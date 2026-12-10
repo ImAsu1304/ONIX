@@ -1,0 +1,5 @@
+langchain-ollama
+langchain-core
+aiosqlite
+sqlite-vec
+fastembed
