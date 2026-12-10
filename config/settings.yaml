@@ -1,0 +1,75 @@
+llm:
+  host: "http://127.0.0.1:11434"
+  model: "onix"
+  default_think: false
+  temperature: 0.4
+  max_history_turns: 20
+  timeout_seconds: 60.0
+
+voice:
+  enabled: true
+  model_path: "src/voice/model/onix-high.onnx"
+  config_path: "src/voice/model/onix-high.onnx.json"
+  speaker_id: null
+  length_scale: 1.0
+  noise_scale: 0.667
+  noise_w: 0.8
+  sentence_silence: 0.15
+  audio_blocksize: 2048
+
+memory:
+  db_path: "data/onix_vault.db"
+  busy_timeout_ms: 5000
+  embedding_model: "BAAI/bge-small-en-v1.5"
+  embedding_dim: 384
+  embedding_cache_dir: "data/models/embeddings"
+  episode_gap_minutes: 30
+  timezone: "Asia/Kolkata"
+
+retrieval:
+  rrf_k: 60
+  candidate_limit: 25
+  top_k_episodes: 5
+  min_cosine_similarity: 0.62
+  ring2_recent_days: 14
+  ring2_min_cosine_similarity: 0.64
+  ring3_archive_min_cosine_similarity: 0.70
+  recency_weight: 0.008
+  recency_half_life_days: 14.0
+  late_night_cutoff_hour: 5
+  waking_session_lookback_hours: 8
+  couple_days_min: 2
+  couple_days_max: 4
+  last_week_min: 5
+  last_week_max: 10
+  recently_days: 14
+
+cognitive:
+  max_parallel_batch_size: 4
+  max_dag_waves: 5
+  immediate_coref_window_turns: 4
+  immediate_coref_max_minutes: 10
+  guard_expiry_hours: 48
+  task_stack_expiry_hours: 72
+  entity_fuzzy_threshold: 0.86
+  default_honorific: "Sir"
+  intent_similarity_threshold: 0.68
+  intent_anchors:
+    - "What did we talk about earlier?"
+    - "Do you remember what I told you?"
+    - "Have we ever discussed this topic before?"
+    - "What did we talk about this morning or evening?"
+    - "What did we discuss yesterday or last week?"
+    - "Check our conversation history."
+    - "How many times did I mention this?"
+    - "Remind me to do something later."
+    - "Set a reminder or deadline for me."
+    - "What reminders or tasks do I have open?"
+    - "Mark my reminder or task as completed."
+    - "You never gave me that command or answer."
+    - "Did I ever tell you my preference or name?"
+    - "Summarize what we discussed today."
+    - "When did we last talk about this?"
+    - "Add this to my reminders list."
+    - "Cancel or complete my open task."
+    - "Recall my previous message."
