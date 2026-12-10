@@ -1,0 +1,42 @@
+[project]
+name = "onix"
+version = "0.1.0"
+description = "Optimal Neural Intelligence X-System"
+readme = "README.md"
+authors = [
+    { name = "ImAsu1304", email = "moharanaasu009@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "fastembed>=0.9.1",
+    "langchain-core>=1.8.5",
+    "langchain-ollama>=1.2.0",
+    "langgraph>=0.4.0",
+    "numpy>=2.5.5",
+    "piper-tts>=1.8.0",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "pyyaml>=6.0.4",
+    "sounddevice>=0.5.6",
+    "sqlite-vec>=0.1.9",
+]
+
+[project.scripts]
+onix = "onix:main"
+
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
