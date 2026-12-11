@@ -310,14 +310,16 @@ class TemporalResolver:
         )
 
     def format_utc_to_local(self, raw_utc_iso: str | None) -> str:
-        """Formats a stored UTC ISO timestamp into readable local date/time (e.g. '2026-12-06 21:00 IST')."""
+        """Formats a stored UTC ISO timestamp into readable local date/time (e.g. '2026-12-06 9:00 PM IST')."""
         if not raw_utc_iso or not raw_utc_iso.strip():
             return "unscheduled"
         try:
             utc_dt = parse_utc_iso(raw_utc_iso)
             local_dt = utc_dt.astimezone(self._tz)
             tz_abbr = local_dt.tzname() or self._mem_cfg.timezone
-            return f"{local_dt.strftime('%Y-%m-%d %H:%M')} {tz_abbr}"
+            hour_12 = local_dt.hour % 12 or 12
+            ampm = "AM" if local_dt.hour < 12 else "PM"
+            return f"{local_dt.strftime('%Y-%m-%d')} {hour_12}:{local_dt.minute:02d} {ampm} {tz_abbr}"
         except Exception:
             return raw_utc_iso
 
@@ -617,6 +619,7 @@ class TemporalResolver:
 
     @staticmethod
     def _extract_clock(text: str) -> tuple[int, int, str | None, bool]:
+        last_match: tuple[int, int, str | None, bool] | None = None
         for m in _CLOCK_RE.finditer(text):
             raw_h = int(m.group(1))
             raw_m = int(m.group(2)) if m.group(2) is not None else 0
@@ -638,8 +641,8 @@ class TemporalResolver:
                 meridiem = "am"
             elif suffix.startswith("pm"):
                 meridiem = "pm"
-            return raw_h, raw_m, meridiem, True
-        return 9, 0, None, False
+            last_match = (raw_h, raw_m, meridiem, True)
+        return last_match if last_match is not None else (9, 0, None, False)
 
     @staticmethod
     def _extract_bucket(low_text: str) -> tuple[int, int, bool]:
