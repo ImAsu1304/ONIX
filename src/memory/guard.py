@@ -63,6 +63,10 @@ _LOOP_TIME_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(
     r"\s*(?:\b(?:by\s+|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?(?:\s*ist|\s*utc)?|tonight|today|tomorrow|this\s+(?:morning|afternoon|evening|night))\b\s*)+$",
     re.IGNORECASE,
 )
+_LOOP_NOUN_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"\s*\b(?:reminders?|commitments?|deadlines?|tasks?)\b\s*$",
+    re.IGNORECASE,
+)
 
 _IGNORED_PROPER_TOKENS: Final[frozenset[str]] = frozenset(
     {
@@ -108,6 +112,9 @@ def strip_loop_boilerplate(raw: str) -> str:
     for _ in range(2):
         text = _LOOP_PREFIX_RE.sub("", text).strip()
         text = _LOOP_TIME_SUFFIX_RE.sub("", text).strip()
+        stripped_noun = _LOOP_NOUN_SUFFIX_RE.sub("", text).strip()
+        if stripped_noun:
+            text = stripped_noun
     return text or raw.strip()
 
 
