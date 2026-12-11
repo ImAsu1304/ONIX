@@ -50,6 +50,18 @@ _INTERROGATIVE_START_RE = re.compile(
     r"^(?:who|what|when|where|why|how|did|do|does|can|could|would|should|is|are|was|were|have|has|had)\b",
     re.IGNORECASE,
 )
+_REMINDER_ACTION_RE = re.compile(
+    r"\b(?:remind(?:er|ers)?|commitment(?:s)?|deadline(?:s)?)\b",
+    re.IGNORECASE,
+)
+_AFFIRMATIVE_REPLY_RE = re.compile(
+    r"^\s*(?:yes|yeah|yep|yup|sure|ok|okay|alright|go ahead|do it|set it|please do|confirm)(?:\s+(?:onix|sir))?[\s.!?,]*$",
+    re.IGNORECASE,
+)
+_ASSISTANT_REMINDER_OFFER_RE = re.compile(
+    r"\b(?:remind(?:er|ers)?|commitment(?:s)?|deadline(?:s)?)\b.*\?",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 class SemanticIntentGate:
@@ -87,12 +99,27 @@ class SemanticIntentGate:
             self._anchor_vecs = vecs
             return vecs
 
-    async def should_bypass_router(self, user_message: str) -> bool:
+    async def should_bypass_router(
+        self,
+        user_message: str,
+        *,
+        history: Sequence[BaseMessage] | None = None,
+    ) -> bool:
         cleaned = user_message.strip()
         if not cleaned:
             return True
-        if "?" in cleaned or _INTERROGATIVE_START_RE.match(cleaned):
+        if (
+            "?" in cleaned
+            or _INTERROGATIVE_START_RE.match(cleaned)
+            or _REMINDER_ACTION_RE.search(cleaned)
+        ):
             return False
+        if history and _AFFIRMATIVE_REPLY_RE.match(cleaned):
+            last_msg = history[-1]
+            if getattr(
+                last_msg, "type", ""
+            ) == "ai" and _ASSISTANT_REMINDER_OFFER_RE.search(str(last_msg.content)):
+                return False
         if self._embedder is None:
             return False
 
@@ -238,13 +265,13 @@ Decide whether the user's latest turn requires dispatching isolated domain worke
 
 REGISTERED INDEPENDENT WORKERS:
 - `MemoryRecallAgent`: Searches past conversation history (`recall_conversations`), retrieves chronological session logs (`check_chronological_window`), and counts exact topic mentions (`count_topic_mentions`).
-- `TaskStateAgent`: Creates, lists, or completes scheduled reminders and commitments (`manage_open_loops`).
+- `TaskStateAgent`: Creates, lists, completes, or clears/removes scheduled reminders and commitments (`manage_open_loops`).
 
 STRICT BOUNDARY RULES:
 1. Choose `AGENT_WORKFLOW` with `MemoryRecallAgent` ONLY when the query asks about OUR/MY/YOUR past conversations, personal facts, people, projects, or exact mention counts.
-2. Choose `AGENT_WORKFLOW` with `TaskStateAgent` ONLY when the user asks to set, schedule, list, or complete a reminder or commitment.
+2. Choose `AGENT_WORKFLOW` with `TaskStateAgent` ONLY when the user asks to set, schedule, list, complete, or clear/remove reminders or commitments—or replies affirmatively after the assistant offered to set or clear a reminder in `Recent Conversation`.
 3. Choose `DIRECT_REPLY` (`steps = []`) for ALL general world/science/history knowledge questions, follow-up explanations, declarative statements, cancellations, venting, or chit-chat.
-4. Extract `sub_task` strictly from `Latest User Message`—never copy nouns from the abstract patterns below.
+4. Extract `sub_task` strictly from `Latest User Message` (or the confirmed reminder offer in `Recent Conversation` on an affirmative reply)—never copy nouns from the abstract patterns below.
 
 <routing_examples_only>
 - "When did [event or phenomenon X] come into existence?" -> `DIRECT_REPLY` (general world/science fact)
@@ -255,6 +282,7 @@ STRICT BOUNDARY RULES:
 - "What did we discuss [time window X]?" -> `AGENT_WORKFLOW` (`MemoryRecallAgent`: check_chronological_window)
 - "How many times did I mention [term X]?" -> `AGENT_WORKFLOW` (`MemoryRecallAgent`: count_topic_mentions)
 - "Remind me [time X] to [task Y]." -> `AGENT_WORKFLOW` (`TaskStateAgent`: manage_open_loops)
+- Assistant: "Would you like me to set a reminder for [task X] at [time Y]?" + User: "Yes." -> `AGENT_WORKFLOW` (`TaskStateAgent`: manage_open_loops for [task X] at [time Y])
 - "The [plan X] is cancelled." -> `DIRECT_REPLY` (declarative update; background Cold Path handles state transition)
 </routing_examples_only>"""
 
@@ -309,7 +337,12 @@ class MultiAgentOrchestrator:
             ),
             "TaskStateAgent": DomainWorkerAgent(
                 name="TaskStateAgent",
-                domain_mission="Schedule, list, or complete persistent real-world reminders and commitments via `manage_open_loops`.",
+                domain_mission=(
+                    "Schedule, list, complete, or clear persistent real-world reminders and commitments via `manage_open_loops`. "
+                    "Use `action='COMPLETE'` to clear/remove/complete a single named reminder, and `action='CLEAR_ALL'` when asked to clear/remove all reminders. "
+                    "Copy the user's exact time words (e.g. '7:14 PM', 'tomorrow at 9 AM') into `time_expression` without doing "
+                    "any timezone or ISO math. If the user corrects a time mid-sentence (e.g. '7 o clock 9 pm'), extract only the final corrected time."
+                ),
                 llm_cfg=llm_cfg,
                 tools=toolkit.as_task_tools(),
             ),
@@ -361,7 +394,10 @@ class MultiAgentOrchestrator:
         return "direct"
 
     async def _node_semantic_gate(self, state: HotPathGraphState) -> dict[str, Any]:
-        bypass = await self._semantic_gate.should_bypass_router(state["user_message"])
+        bypass = await self._semantic_gate.should_bypass_router(
+            state["user_message"],
+            history=state.get("history"),
+        )
         if bypass:
             return {
                 "bypass_router": True,
