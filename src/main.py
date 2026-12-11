@@ -56,9 +56,7 @@ async def _proactive_listener(
     """Safely emits queued proactive cold-path follow-ups after active speech & hot-path turns finish."""
     while not stop_event.is_set():
         try:
-            insight = await asyncio.wait_for(
-                engine.proactive_queue.get(), timeout=0.25
-            )
+            insight = await asyncio.wait_for(engine.proactive_queue.get(), timeout=0.25)
         except TimeoutError:
             continue
 
@@ -82,6 +80,23 @@ async def _proactive_listener(
         engine.proactive_queue.task_done()
 
 
+async def _reminder_scheduler_loop(
+    engine: OnixConversationEngine,
+    stop_event: asyncio.Event,
+    poll_interval_seconds: float = 10.0,
+) -> None:
+    """Polls scheduled open_loops every 10s for 5-minute pre-alerts and exact-time triggers."""
+    while not stop_event.is_set():
+        try:
+            await engine.check_due_reminders()
+        except Exception:
+            logging.getLogger(__name__).exception("Reminder scheduler tick failed.")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_seconds)
+        except TimeoutError:
+            continue
+
+
 async def run_onix() -> None:
     settings = OnixSettings.load(Path("config/settings.yaml"))
     engine = OnixConversationEngine(settings)
@@ -92,9 +107,8 @@ async def run_onix() -> None:
         tts.start()
 
     stop_event = asyncio.Event()
-    proactive_task = asyncio.create_task(
-        _proactive_listener(engine, tts, stop_event)
-    )
+    proactive_task = asyncio.create_task(_proactive_listener(engine, tts, stop_event))
+    reminder_task = asyncio.create_task(_reminder_scheduler_loop(engine, stop_event))
 
     print_banner()
     print("ONIX online. Type 'exit' or 'quit' to shut down.\n")
@@ -129,8 +143,9 @@ async def run_onix() -> None:
             _speak_reply(tts, result.assistant_reply)
     finally:
         stop_event.set()
+        reminder_task.cancel()
         proactive_task.cancel()
-        await asyncio.gather(proactive_task, return_exceptions=True)
+        await asyncio.gather(reminder_task, proactive_task, return_exceptions=True)
         if tts is not None:
             tts.shutdown()
         await engine.shutdown()
