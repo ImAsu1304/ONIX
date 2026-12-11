@@ -14,6 +14,7 @@ from src.memory.guard import (
     classify_loop_pair,
     extract_numeric_tokens,
     extract_proper_entity_tokens,
+    similarity_ratio,
 )
 from src.memory.retrieval import OnixRetriever
 from src.memory.temporal import TemporalResolver, to_utc_iso
@@ -111,12 +112,12 @@ class OnixMemoryToolkit:
 
     async def manage_open_loops(
         self,
-        action: Literal["LIST", "ADD", "COMPLETE"],
+        action: Literal["LIST", "ADD", "COMPLETE", "CLEAR_ALL"],
         description: str = "",
-        due_at_utc: str = "",
+        time_expression: str = "",
         loop_type: Literal["COMMITMENT", "REMINDER", "DEADLINE"] = "REMINDER",
     ) -> str:
-        """READ/WRITE manager for persistent scheduled reminders, deadlines, and commitments in the open_loops table. Actions: LIST, ADD, COMPLETE. Pass any natural date/time expression (e.g. 'tonight', 'at 8 o'clock', 'tomorrow 9 am', '26th November 5 pm') or ISO timestamp into due_at_utc."""
+        """READ/WRITE manager for persistent scheduled reminders, deadlines, and commitments in the open_loops table. Actions: LIST, ADD, COMPLETE (mark/clear/remove a specific reminder by description), CLEAR_ALL (clear/dismiss all active reminders and commitments). Pass ONLY the user's raw natural date/time phrase (e.g. '7:14 PM', 'tonight', 'at 8 o'clock', 'tomorrow 9 am', 'in 20 minutes') into time_expression. NEVER convert times to UTC or ISO timestamps yourself."""
         if action == "LIST":
             async with self._vault.read_connection() as conn:
                 cur = await conn.execute("""
@@ -135,7 +136,7 @@ class OnixMemoryToolkit:
             return "Active reminders and commitments:\n" + "\n".join(lines)
 
         if action == "ADD":
-            resolved_due = self._temporal.resolve_due_timestamp(due_at_utc)
+            resolved_due = self._temporal.resolve_due_timestamp(time_expression)
             res = await self._guard.upsert_open_loop(
                 description=description,
                 loop_type=loop_type,
@@ -150,9 +151,48 @@ class OnixMemoryToolkit:
 
         now_iso = to_utc_iso(datetime.now(UTC))
         target_canon = canonical_loop_text(description)
-        target_tokens = set(re.findall(r"[a-z0-9]+", target_canon))
+
+        if action == "CLEAR_ALL" or target_canon in {
+            "",
+            "all",
+            "all active",
+            "everything",
+        }:
+            async with self._vault.write_transaction() as conn:
+                cur = await conn.execute(
+                    """
+                    UPDATE open_loops
+                    SET status = 'DISMISSED', resolved_at_utc = ?
+                    WHERE status IN ('OPEN', 'SNOOZED');
+                    """,
+                    (now_iso,),
+                )
+                cleared_count = cur.rowcount
+            if cleared_count == 0:
+                return "No active reminders or commitments to clear."
+            return f"Cleared {cleared_count} active reminder(s)/commitment(s)."
+
+        raw_target_tokens = set(re.findall(r"[a-z0-9]+", target_canon))
+        target_tokens = (
+            raw_target_tokens - {"the", "a", "an", "my"} or raw_target_tokens
+        )
         target_nums = extract_numeric_tokens(target_canon)
         target_entities = extract_proper_entity_tokens(description)
+
+        def _tokens_match(q_tokens: set[str], cand_tokens: set[str]) -> bool:
+            if not q_tokens or not cand_tokens:
+                return False
+            for q_tok in q_tokens:
+                if q_tok in cand_tokens:
+                    continue
+                if len(q_tok) < 5:
+                    return False
+                if not any(
+                    len(c_tok) >= 5 and similarity_ratio(q_tok, c_tok) >= 0.82
+                    for c_tok in cand_tokens
+                ):
+                    return False
+            return True
 
         async with self._vault.write_transaction() as conn:
             cur = await conn.execute(
@@ -167,14 +207,16 @@ class OnixMemoryToolkit:
                     matched.append(r)
                     continue
                 r_canon = canonical_loop_text(r_desc)
+                if target_nums and extract_numeric_tokens(r_canon) != target_nums:
+                    continue
+                if target_entities and not target_entities.issubset(
+                    extract_proper_entity_tokens(r_desc)
+                ):
+                    continue
                 r_tokens = set(re.findall(r"[a-z0-9]+", r_canon))
-                if target_tokens and target_tokens.issubset(r_tokens):
-                    if target_nums and extract_numeric_tokens(r_canon) != target_nums:
-                        continue
-                    if target_entities and not target_entities.issubset(
-                        extract_proper_entity_tokens(r_desc)
-                    ):
-                        continue
+                if _tokens_match(target_tokens, r_tokens) or (
+                    similarity_ratio(r_canon, target_canon) >= 0.80
+                ):
                     matched.append(r)
 
             if not matched:
