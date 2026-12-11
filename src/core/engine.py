@@ -20,15 +20,17 @@ from src.core.config import OnixSettings
 from src.memory.cold_path import CognitiveColdPath, ProactiveInsight
 from src.memory.embedder import OnixEmbedder
 from src.memory.executor import DagBatchToolExecutor, ToolInvocationSpec
-from src.memory.guard import MemoryGuardEngine
+from zoneinfo import ZoneInfo
+
+from src.memory.guard import MemoryGuardEngine, strip_loop_boilerplate
 from src.memory.retrieval import OnixRetriever
-from src.memory.temporal import TemporalResolver
+from src.memory.temporal import TemporalResolver, parse_utc_iso, to_utc_iso
 from src.memory.tools import OnixMemoryToolkit
 from src.memory.vault import ConversationTurnRecord, OnixVault
 
 logger = logging.getLogger(__name__)
 
-_ONIX_SYSTEM_PROMPT = """You are ONIX (Optimal Neural Intelligence X-System), a sharp, grounded, JARVIS-inspired personal chief-of-staff addressing the user as "{honorific}" (never use their personal first name).
+_ONIX_SYSTEM_PROMPT = """You are ONIX (Optimal Neural Intelligence X-System), a sharp, grounded, JARVIS-inspired personal chief-of-staff created by Asutosh, address the user as "{honorific}" (never use their personal first name).
 
 BEHAVIORAL DIRECTIVES:
 1. NATURAL CHIEF-OF-STAFF VOICE:
@@ -40,9 +42,10 @@ BEHAVIORAL DIRECTIVES:
    - Synthesize answers cleanly from `RETRIEVED TOOL FINDINGS` in smooth, natural sentences without raw database jargon.
    - If findings report `FOUND_OUTSIDE_WINDOW`, state clearly that nothing occurred in the requested timeframe and give the exact date and time of day where it actually happened.
    - If findings report `NEVER_DISCUSSED` when the user asked about past conversations or personal history, your FIRST sentence MUST explicitly state that you have not discussed that topic (or had no record of it in that timeframe), and NEVER answer the topic as if it were a general knowledge question.
-   - Only give explicit action confirmations when `manage_open_loops` schedules, lists, or completes a reminder (and if `NOOP_ALREADY_KNOWN`, confirm that reminder is already active).
+   - Only give explicit action confirmations when `manage_open_loops` schedules, lists, completes, or clears reminders (and if `NOOP_ALREADY_KNOWN`, confirm that reminder is already active).
+   - NEVER claim you scheduled, added, updated, or removed a reminder unless `--- RETRIEVED TOOL FINDINGS ---` explicitly confirms the action. If no tool ran when the user mentions an upcoming event or time, acknowledge it naturally or ask "Would you like me to set a reminder for [event X] at [time Y], Sir?" instead of pretending it was saved.
 
-- CLOCK TIME FORMATTING: When stating the current time or any clock time, convert 24-hour timestamps cleanly into 12-hour AM/PM format (e.g., "11:40 PM", "9:15 AM"). NEVER combine 24-hour hours with AM/PM (never write "23:40 PM" or duplicate both formats).
+- CLOCK TIME FORMATTING: Only mention the current time or date when explicitly asked or when confirming a scheduled reminder. When stating any clock time, use clean 12-hour AM/PM format (e.g., "11:40 PM", "9:15 AM") and never mix 24-hour hours with AM/PM.
 
 --- CURRENT TIME ---
 {time_header}
@@ -134,6 +137,7 @@ class OnixConversationEngine:
         self._history: deque[BaseMessage] = deque(
             maxlen=settings.llm.max_history_turns * 2
         )
+        self._pre_alerted_loop_ids: set[str] = set()
 
     async def start(self) -> None:
         await asyncio.to_thread(self.embedder.start)
@@ -246,6 +250,144 @@ class OnixConversationEngine:
             tool_calls_executed=total_tools_run,
             tool_names_called=tool_names_called,
         )
+
+    def _format_alert_clock(self, due_utc: datetime, local_now: datetime) -> str:
+        tz = ZoneInfo(self._settings.memory.timezone)
+        local_due = due_utc.astimezone(tz)
+        hour_12 = local_due.hour % 12 or 12
+        ampm = "AM" if local_due.hour < 12 else "PM"
+        clock_str = f"{hour_12}:{local_due.minute:02d} {ampm}"
+        if local_due.date() == local_now.date():
+            return clock_str
+        if (local_due.date() - local_now.date()).days == 1:
+            return f"tomorrow at {clock_str}"
+        return f"{local_due.strftime('%Y-%m-%d')} at {clock_str}"
+
+    async def check_due_reminders(
+        self,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[ProactiveInsight]:
+        """Checks OPEN scheduled reminders for 5-minute pre-alerts and exact-time due alerts."""
+        if self.hot_path_active.is_set():
+            return []
+
+        ref_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
+        now_iso = to_utc_iso(ref_utc)
+        local_now = self.temporal.current_context(ref_utc).local_dt
+        honorific = self._settings.cognitive.default_honorific
+
+        async with self.vault.read_connection() as conn:
+            cur = await conn.execute("""
+                SELECT id, description, loop_type, due_at_utc, created_at_utc
+                FROM open_loops
+                WHERE status = 'OPEN' AND due_at_utc IS NOT NULL;
+                """)
+            rows = await cur.fetchall()
+
+        if not rows:
+            self._pre_alerted_loop_ids.clear()
+            return []
+
+        active_ids = {str(r["id"]) for r in rows}
+        self._pre_alerted_loop_ids.intersection_update(active_ids)
+
+        emitted: list[ProactiveInsight] = []
+        episode_id: str | None = None
+
+        for row in rows:
+            loop_id = str(row["id"])
+            raw_desc = str(row["description"]).strip()
+            clean_task = strip_loop_boilerplate(raw_desc) or raw_desc
+            try:
+                due_dt = parse_utc_iso(str(row["due_at_utc"]))
+                created_dt = parse_utc_iso(str(row["created_at_utc"]))
+            except ValueError:
+                continue
+
+            seconds_until_due = (due_dt - ref_utc).total_seconds()
+            lead_seconds = (due_dt - created_dt).total_seconds()
+            human_time = self._format_alert_clock(due_dt, local_now)
+
+            # 1. Silently expire stale reminders overdue by > 1 hour
+            if seconds_until_due < -3600:
+                async with self.vault.write_transaction() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE open_loops
+                        SET status = 'EXPIRED', resolved_at_utc = ?
+                        WHERE id = ? AND status = 'OPEN';
+                        """,
+                        (now_iso, loop_id),
+                    )
+                self._pre_alerted_loop_ids.discard(loop_id)
+                continue
+
+            # 2. Exact-time alert (due now or within grace window)
+            if seconds_until_due <= 0:
+                updated = False
+                async with self.vault.write_transaction() as conn:
+                    cur = await conn.execute(
+                        """
+                        UPDATE open_loops
+                        SET status = 'COMPLETED', resolved_at_utc = ?, alerted_count = alerted_count + 1
+                        WHERE id = ? AND status = 'OPEN';
+                        """,
+                        (now_iso, loop_id),
+                    )
+                    updated = cur.rowcount > 0
+                self._pre_alerted_loop_ids.discard(loop_id)
+                if updated:
+                    if episode_id is None:
+                        episode_id = await self.temporal.resolve_or_create_episode_id(
+                            self.vault, ref_utc
+                        )
+                    insight = ProactiveInsight(
+                        episode_id=episode_id,
+                        message=f"{honorific}, it's time to {clean_task} (scheduled for {human_time}).",
+                        triggered_by_node_id=loop_id,
+                    )
+                    emitted.append(insight)
+                    await self.proactive_queue.put(insight)
+                continue
+
+            # Reset pre-alert flag if reminder was rescheduled further into the future
+            if seconds_until_due > 300:
+                self._pre_alerted_loop_ids.discard(loop_id)
+                continue
+
+            # 3. 5-minute pre-alert (only if scheduled >= 10 mins ahead and > 30s remain)
+            if (
+                0 < seconds_until_due <= 300
+                and seconds_until_due > 30
+                and lead_seconds >= 600
+                and loop_id not in self._pre_alerted_loop_ids
+            ):
+                self._pre_alerted_loop_ids.add(loop_id)
+                async with self.vault.write_transaction() as conn:
+                    await conn.execute(
+                        """
+                        UPDATE open_loops
+                        SET alerted_count = alerted_count + 1
+                        WHERE id = ? AND status = 'OPEN';
+                        """,
+                        (loop_id,),
+                    )
+                if episode_id is None:
+                    episode_id = await self.temporal.resolve_or_create_episode_id(
+                        self.vault, ref_utc
+                    )
+                mins_left = max(1, round(seconds_until_due / 60))
+                unit = "minute" if mins_left == 1 else "minutes"
+                insight = ProactiveInsight(
+                    episode_id=episode_id,
+                    message=f"Heads up, {honorific}—you have a reminder to {clean_task} in {mins_left} {unit} at {human_time}.",
+                    triggered_by_node_id=loop_id,
+                )
+                emitted.append(insight)
+                await self.proactive_queue.put(insight)
+
+        return emitted
 
     async def record_proactive_message(
         self,
