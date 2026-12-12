@@ -1,5 +1,12 @@
-langchain-ollama
-langchain-core
-aiosqlite
-sqlite-vec
-fastembed
+langchain-ollama>=1.2.0
+langchain-core>=1.8.5
+langgraph>=0.4.0
+aiosqlite>=0.22.1
+sqlite-vec>=0.1.9
+fastembed>=0.9.1
+numpy>=2.5.5
+piper-tts>=1.8.0
+pydantic>=2.14.4
+pydantic-settings>=2.16.4
+pyyaml>=6.0.4
+sounddevice>=0.5.6
