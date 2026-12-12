@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import re
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -30,7 +33,234 @@ from src.memory.vault import ConversationTurnRecord, OnixVault
 
 logger = logging.getLogger(__name__)
 
-_ONIX_SYSTEM_PROMPT = """You are ONIX (Optimal Neural Intelligence X-System), a sharp, grounded, JARVIS-inspired personal chief-of-staff created by Asutosh, address the user as "{honorific}" (never use their personal first name).
+_ABBREVIATIONS: frozenset[str] = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "miss",
+        "dr",
+        "prof",
+        "rev",
+        "fr",
+        "sr",
+        "jr",
+        "st",
+        "capt",
+        "col",
+        "gen",
+        "lt",
+        "sgt",
+        "gov",
+        "pres",
+        "rep",
+        "sen",
+        "etc",
+        "vs",
+        "approx",
+        "apt",
+        "dept",
+        "est",
+        "fig",
+        "inc",
+        "ltd",
+        "corp",
+        "co",
+        "no",
+        "vol",
+        "pp",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri",
+        "sat",
+        "sun",
+    }
+)
+_CLOSING_WRAPPER_CHARS: frozenset[str] = frozenset({'"', "'", "”", "’", ")", "]"})
+_THINK_TAG_PREFIXES: tuple[str, ...] = (
+    "<think>",
+    "</think>",
+)
+
+
+class SentenceStreamBuffer:
+    """Incrementally segments streamed LLM tokens into TTS-ready sentences without false splits."""
+
+    def __init__(self) -> None:
+        self._raw_buf: str = ""
+        self._text_buf: str = ""
+        self._in_think: bool = False
+
+    def feed(self, delta: str) -> tuple[str, list[str]]:
+        """Ingests a token delta and returns (visible_text_delta, completed_sentences)."""
+        if not delta:
+            return "", []
+        visible_delta = self._filter_think_tags(delta)
+        if not visible_delta:
+            return "", []
+        self._text_buf += visible_delta
+        return visible_delta, self._extract_ready_sentences()
+
+    def flush(self) -> tuple[str, list[str]]:
+        """Flushes any remaining buffered text at end-of-stream."""
+        trailing_visible = ""
+        if self._raw_buf:
+            if not self._in_think:
+                trailing_visible = self._raw_buf
+                self._text_buf += trailing_visible
+            self._raw_buf = ""
+
+        sentences = self._extract_ready_sentences()
+        remainder = self._text_buf.strip()
+        self._text_buf = ""
+        if remainder:
+            sentences.append(remainder)
+        return trailing_visible, sentences
+
+    def _filter_think_tags(self, delta: str) -> str:
+        self._raw_buf += delta
+        out_parts: list[str] = []
+
+        while self._raw_buf:
+            lower_buf = self._raw_buf.lower()
+            if self._in_think:
+                end_idx = lower_buf.find("</think>")
+                if end_idx != -1:
+                    self._raw_buf = self._raw_buf[end_idx + len("</think>") :]
+                    self._in_think = False
+                    continue
+                hold = self._partial_tag_suffix_len(lower_buf, "</think>")
+                self._raw_buf = (
+                    self._raw_buf[len(self._raw_buf) - hold :] if hold else ""
+                )
+                break
+            else:
+                start_idx = lower_buf.find("<think>")
+                if start_idx != -1:
+                    if start_idx > 0:
+                        out_parts.append(self._raw_buf[:start_idx])
+                    self._raw_buf = self._raw_buf[start_idx + len("<think>") :]
+                    self._in_think = True
+                    continue
+                hold = self._partial_tag_suffix_len(lower_buf, "<think>")
+                emit_len = len(self._raw_buf) - hold
+                if emit_len > 0:
+                    out_parts.append(self._raw_buf[:emit_len])
+                    self._raw_buf = self._raw_buf[emit_len:]
+                break
+
+        return "".join(out_parts)
+
+    @staticmethod
+    def _partial_tag_suffix_len(lower_text: str, tag: str) -> int:
+        max_check = min(len(lower_text), len(tag) - 1)
+        for length in range(max_check, 0, -1):
+            if lower_text.endswith(tag[:length]):
+                return length
+        return 0
+
+    def _extract_ready_sentences(self) -> list[str]:
+        sentences: list[str] = []
+        n = len(self._text_buf)
+        i = 0
+
+        while i < n:
+            ch = self._text_buf[i]
+            if ch not in ".!?":
+                i += 1
+                continue
+
+            # Consume consecutive punctuation (e.g. '...', '?!', '!!')
+            punct_end = i + 1
+            while punct_end < n and self._text_buf[punct_end] in ".!?":
+                punct_end += 1
+
+            # Decimal or version number (e.g. '9.4', 'v2.0')
+            if (
+                ch == "."
+                and punct_end == i + 1
+                and punct_end < n
+                and self._text_buf[punct_end].isdigit()
+            ):
+                i = punct_end
+                continue
+
+            # Consume optional closing quote or bracket after punctuation
+            end_idx = punct_end
+            while end_idx < n and self._text_buf[end_idx] in _CLOSING_WRAPPER_CHARS:
+                end_idx += 1
+
+            # Wait for trailing whitespace during streaming so mid-token decimals/acronyms don't split
+            if end_idx >= n or not self._text_buf[end_idx].isspace():
+                i = end_idx
+                continue
+
+            if ch == "." and punct_end == i + 1 and self._is_false_period(i):
+                i = end_idx
+                continue
+
+            candidate = self._text_buf[:end_idx].strip()
+            if candidate:
+                sentences.append(candidate)
+
+            # Advance past trailing whitespace and reset buffer
+            ws_end = end_idx
+            while ws_end < n and self._text_buf[ws_end].isspace():
+                ws_end += 1
+            self._text_buf = self._text_buf[ws_end:]
+            n = len(self._text_buf)
+            i = 0
+
+        return sentences
+
+    def _is_false_period(self, dot_idx: int) -> bool:
+        prefix = self._text_buf[:dot_idx]
+        # Numbered list prefix at start of line/segment (e.g. '1. ', '12. ')
+        last_line = prefix.rsplit("\n", 1)[-1]
+        if re.fullmatch(r"\s*\d{1,3}", last_line):
+            return True
+
+        token_match = re.search(r"([A-Za-z0-9._-]+)$", prefix)
+        if not token_match:
+            return False
+        token = token_match.group(1)
+
+        # Multi-dot acronyms/time markers/domains (e.g. 'e.g', 'a.m', 'p.m', 'U.S', 'J.A.R.V.I.S')
+        if "." in token:
+            return True
+
+        lower_tok = token.lower()
+        # Single-letter initials (e.g. 'J. K. Rowling')
+        if len(lower_tok) == 1 and lower_tok.isalpha():
+            return True
+
+        return lower_tok in _ABBREVIATIONS
+
+
+def split_sentences(text: str) -> list[str]:
+    """Splits a complete string into sentences using the same edge-case rules as streaming."""
+    seg = SentenceStreamBuffer()
+    _, sents = seg.feed(text)
+    _, tail = seg.flush()
+    sents.extend(tail)
+    return sents
+
+
+_ONIX_SYSTEM_PROMPT = """You are ONIX (Optimal Neural Intelligence X-System), a sharp, grounded, JARVIS-inspired personal chief-of-staff created by Asutosh, you are speaking to him directly, address him as "{honorific}" (never use his personal first name).
 
 BEHAVIORAL DIRECTIVES:
 1. NATURAL CHIEF-OF-STAFF VOICE:
@@ -190,12 +420,25 @@ class OnixConversationEngine:
         ctx = self.temporal.current_context(now_utc)
         return f"{ctx.local_iso} ({ctx.day_of_week}, {ctx.time_bucket})"
 
+    @staticmethod
+    async def _dispatch_callback(
+        cb: Callable[[str], Awaitable[None] | None] | None,
+        payload: str,
+    ) -> None:
+        if cb is None or not payload:
+            return
+        res = cb(payload)
+        if inspect.isawaitable(res):
+            await res
+
     async def handle_user_turn(
         self,
         user_message: str,
         *,
         run_cold_path_inline: bool = False,
         now_utc: datetime | None = None,
+        on_token: Callable[[str], Awaitable[None] | None] | None = None,
+        on_sentence: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> TurnExecutionResult:
         async with self.turn_lock:
             self.hot_path_active.set()
@@ -207,12 +450,32 @@ class OnixConversationEngine:
                 )
 
                 if self.orchestrator is not None:
-                    final_reply, tool_names_called = await self.orchestrator.run_turn(
+                    segmenter = SentenceStreamBuffer()
+                    visible_parts: list[str] = []
+
+                    async def _handle_raw_delta(raw_delta: str) -> None:
+                        vis_delta, ready_sentences = segmenter.feed(raw_delta)
+                        if vis_delta:
+                            visible_parts.append(vis_delta)
+                            await self._dispatch_callback(on_token, vis_delta)
+                        for sentence in ready_sentences:
+                            await self._dispatch_callback(on_sentence, sentence)
+
+                    _, tool_names_called = await self.orchestrator.stream_turn(
                         user_message=user_message,
                         history=list(self._history),
                         system_prompt=sys_prompt,
                         time_header=time_header,
+                        on_token=_handle_raw_delta,
                     )
+                    trailing_vis, final_sentences = segmenter.flush()
+                    if trailing_vis:
+                        visible_parts.append(trailing_vis)
+                        await self._dispatch_callback(on_token, trailing_vis)
+                    for sentence in final_sentences:
+                        await self._dispatch_callback(on_sentence, sentence)
+
+                    final_reply = "".join(visible_parts).strip()
                     total_tools_run = len(tool_names_called)
                 else:
                     await self._wait_for_cold_path_with_timeout()
@@ -222,6 +485,10 @@ class OnixConversationEngine:
                             sys_prompt=sys_prompt,
                         )
                     )
+                    if final_reply:
+                        await self._dispatch_callback(on_token, final_reply)
+                        for sentence in split_sentences(final_reply):
+                            await self._dispatch_callback(on_sentence, sentence)
 
                 self._history.append(HumanMessage(content=user_message))
                 self._history.append(AIMessage(content=final_reply))
