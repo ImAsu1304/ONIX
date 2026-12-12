@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import sys
 import time
 from pathlib import Path
@@ -13,15 +12,13 @@ except ImportError:  # pragma: no cover
     readline = None  # type: ignore[assignment]
 
 from src.core.config import OnixSettings
-from src.core.engine import OnixConversationEngine
+from src.core.engine import OnixConversationEngine, split_sentences
 from src.voice.tts import PiperTTSEngine
 
 logging.basicConfig(
     level=logging.WARNING,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def print_banner() -> None:
@@ -42,7 +39,7 @@ def print_banner() -> None:
 def _speak_reply(tts: PiperTTSEngine | None, text: str) -> None:
     if tts is None or not text.strip():
         return
-    for sentence in _SENTENCE_SPLIT_RE.split(text.strip()):
+    for sentence in split_sentences(text.strip()):
         clean_s = sentence.strip()
         if clean_s:
             tts.enqueue(clean_s)
@@ -130,17 +127,52 @@ async def run_onix() -> None:
                 tts.interrupt()
 
             t_start = time.perf_counter()
-            result = await engine.handle_user_turn(clean_input)
+            first_token_sec: float | None = None
+            leading_whitespace_stripped = False
+
+            sys.stdout.write("ONIX: ")
+            sys.stdout.flush()
+
+            def _on_token(delta: str) -> None:
+                nonlocal first_token_sec, leading_whitespace_stripped
+                if not leading_whitespace_stripped:
+                    delta = delta.lstrip()
+                    if not delta:
+                        return
+                    leading_whitespace_stripped = True
+                if first_token_sec is None:
+                    first_token_sec = time.perf_counter() - t_start
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+
+            def _on_sentence(sentence: str) -> None:
+                if tts is not None and sentence.strip():
+                    tts.enqueue(sentence.strip())
+
+            result = await engine.handle_user_turn(
+                clean_input,
+                on_token=_on_token,
+                on_sentence=_on_sentence,
+            )
             latency_sec = time.perf_counter() - t_start
 
+            if not leading_whitespace_stripped and result.assistant_reply:
+                sys.stdout.write(result.assistant_reply)
+            sys.stdout.write("\n")
+
+            ttft_label = (
+                f"{first_token_sec:.2f}s"
+                if first_token_sec is not None
+                else f"{latency_sec:.2f}s"
+            )
             tools_label = (
                 f"{result.tool_calls_executed} ({', '.join(result.tool_names_called)})"
                 if result.tool_names_called
                 else "0"
             )
-            print(f"ONIX: {result.assistant_reply}")
-            print(f"      [Latency: {latency_sec:.2f}s | Tools: {tools_label}]\n")
-            _speak_reply(tts, result.assistant_reply)
+            print(
+                f"      [TTFT: {ttft_label} | Total: {latency_sec:.2f}s | Tools: {tools_label}]\n"
+            )
     finally:
         stop_event.set()
         reminder_task.cancel()
