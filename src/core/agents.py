@@ -5,11 +5,11 @@ import logging
 import math
 import re
 import struct
-from collections.abc import Awaitable, Callable
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
-from collections.abc import Sequence
 from src.core.config import _DEFAULT_INTENT_ANCHORS
 from langchain_core.messages import (
     AIMessage,
@@ -454,7 +454,23 @@ class MultiAgentOrchestrator:
             tools_called.extend(out.tools_called)
         return {"outcomes": outcomes, "tools_called": tools_called}
 
-    async def _node_synthesizer(self, state: HotPathGraphState) -> dict[str, Any]:
+    @staticmethod
+    def _extract_chunk_text(chunk: Any) -> str:
+        content = getattr(chunk, "content", "")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text", "")))
+            return "".join(parts)
+        return str(content) if content else ""
+
+    @staticmethod
+    def _build_synthesizer_messages(state: HotPathGraphState) -> list[BaseMessage]:
         synth_messages: list[BaseMessage] = [
             SystemMessage(content=state["system_prompt"]),
             *state.get("history", []),
@@ -475,7 +491,10 @@ class MultiAgentOrchestrator:
                     )
                 )
             )
+        return synth_messages
 
+    async def _node_synthesizer(self, state: HotPathGraphState) -> dict[str, Any]:
+        synth_messages = self._build_synthesizer_messages(state)
         final_ai: AIMessage = await self._synthesizer.ainvoke(synth_messages)
         return {"final_reply": str(final_ai.content).strip()}
 
@@ -499,6 +518,45 @@ class MultiAgentOrchestrator:
             }
         )
         return final_state["final_reply"], final_state.get("tools_called", [])
+
+    async def stream_turn(
+        self,
+        *,
+        user_message: str,
+        history: list[BaseMessage],
+        system_prompt: str,
+        time_header: str,
+        on_token: Callable[[str], Awaitable[None] | None] | None = None,
+    ) -> tuple[str, list[str]]:
+        """Executes gate/router/tools and streams synthesizer tokens incrementally."""
+        state: HotPathGraphState = {
+            "user_message": user_message,
+            "history": history,
+            "system_prompt": system_prompt,
+            "time_header": time_header,
+        }
+        state.update(await self._node_semantic_gate(state))
+
+        if self._route_after_gate(state) == "classify":
+            state.update(await self._node_router(state))
+            if self._route_after_router(state) == "execute":
+                state.update(await self._node_tool_executor(state))
+
+        synth_messages = self._build_synthesizer_messages(state)
+        chunks: list[str] = []
+
+        async for chunk in self._synthesizer.astream(synth_messages):
+            delta = self._extract_chunk_text(chunk)
+            if not delta:
+                continue
+            chunks.append(delta)
+            if on_token is not None:
+                res = on_token(delta)
+                if inspect.isawaitable(res):
+                    await res
+
+        full_reply = "".join(chunks).strip()
+        return full_reply, state.get("tools_called", [])
 
     async def _execute_dag_waves(
         self,
